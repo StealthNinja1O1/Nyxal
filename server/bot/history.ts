@@ -28,6 +28,15 @@ export interface FormattedMessage {
   hasAttachments?: boolean;
 }
 
+// rich = webhook/bot embeds, not link previews. fields and footers skipped
+function embedText(msg: Message): string {
+  return msg.embeds
+    .filter((e) => e.data.type === "rich")
+    .map((e) => [e.title, e.description].filter(Boolean).join("\n"))
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 // clamp to discord's 100 message fetch limit. fuck that api.
 export async function fetchMessageHistory(
   log: Logger,
@@ -79,9 +88,11 @@ export async function fetchMessageHistory(
       sorted.map(async (msg) => {
         const hasStickers = msg.stickers.size > 0;
         const hasAttachments = msg.attachments.size > 0;
-        if (msg.author.bot && msg.content.trim() === "" && !hasStickers && !hasAttachments) return null;
+        const embeds = embedText(msg);
+        const text = embeds ? `${msg.content}\n${embeds}`.trim() : msg.content;
+        if (msg.author.bot && text.trim() === "" && !hasStickers && !hasAttachments) return null;
 
-        let processedContent = resolveMentions(msg.content);
+        let processedContent = resolveMentions(text);
         if (hasStickers) {
           const stickerStr = Array.from(msg.stickers.values())
             .map((s) => `Sent sticker: "${s.name}"`)
@@ -193,9 +204,10 @@ export async function fetchReferencedMessage(
       referenced.member?.displayName ||
       referenced.author.displayName ||
       referenced.author.username;
+    const embeds = embedText(referenced);
     const text = `[{{user}} is replying to]
     ---------------------
-    ${referenced.content}
+    ${[referenced.content, embeds].filter(Boolean).join("\n")}
      (by @${displayName})
     --------------------- 
     `;
