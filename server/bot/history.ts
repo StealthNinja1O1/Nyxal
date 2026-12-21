@@ -1,6 +1,16 @@
 import type { Message, User } from "discord.js";
+import { MessageReferenceType } from "discord.js";
 import type { ImageAttachment, ReactionInfo } from "./types";
 import { compressImage, encodeUncompressed } from "./utils/imageProcessor";
+import {
+  attachmentsList,
+  fetchFileText,
+  isImageAttachment,
+  isTextAttachment,
+  sanitizeLabel,
+  toFileAttachment,
+  type FileAttachment,
+} from "./utils/fileText";
 import type { Logger } from "./utils/logger";
 import type { CommandMetadataStore } from "./stores/commandMetadataStore";
 
@@ -11,12 +21,13 @@ export interface HistoryMessage {
   createdAt: Date;
   member?: User | null;
   reactions?: ReactionInfo[];
-  hasAttachments?: boolean;
+  system?: boolean;
 }
 
 export interface ReferencedMessageInfo {
   text: string;
   images: ImageAttachment[];
+  files: FileAttachment[];
 }
 
 export interface FormattedMessage {
@@ -25,8 +36,10 @@ export interface FormattedMessage {
   content: string;
   createdAt: Date;
   reactions?: ReactionInfo[];
-  hasAttachments?: boolean;
+  system?: boolean;
 }
+
+const MAX_SYSTEM_MESSAGES = 5;
 
 // rich = webhook/bot embeds, not link previews. fields and footers skipped
 function embedText(msg: Message): string {
@@ -35,6 +48,76 @@ function embedText(msg: Message): string {
     .map((e) => [e.title, e.description].filter(Boolean).join("\n"))
     .filter(Boolean)
     .join("\n\n");
+}
+
+function authorDisplayName(msg: Message): string {
+  return msg.member?.displayName || msg.author.displayName || msg.author.username;
+}
+
+function forwardText(msg: Message): string {
+  return [...msg.messageSnapshots.values()]
+    .map((raw) => {
+      const snap = raw as unknown as Message;
+      const body = [snap.content, embedText(snap), attachmentsList(snap.attachments.values())].filter(Boolean).join("\n");
+      const origin = snap.author.bot ? ", a bot" : "";
+      return `[Forwarded message from @${authorDisplayName(snap)} (${snap.author.username}${origin}): ${body}]`;
+    })
+    .join("\n");
+}
+
+function pollText(msg: Message): string {
+  const poll = msg.poll;
+  if (!poll) return "";
+  const answers = [...poll.answers.values()].map((a, i) => {
+    const label = a.text ?? a.emoji?.toString() ?? `option ${i + 1}`;
+    const votes = a.voteCount ?? 0;
+    return `${label} (${votes} vote${votes === 1 ? "" : "s"})`;
+  });
+  const state = poll.resultsFinalized ? " - final results" : "";
+  return `[Poll: ${poll.question.text ?? ""} - ${answers.join(", ")}${state}]`;
+}
+
+export function describeMessageSignals(msg: Message, opts: { attachments?: boolean } = {}): string {
+  const parts = [embedText(msg), forwardText(msg), pollText(msg)];
+  if (opts.attachments !== false) parts.push(attachmentsList(msg.attachments.values()));
+  if (msg.stickers.size > 0) {
+    const names = [...msg.stickers.values()].map((s) => `"${s.name}"`).join(", ");
+    parts.push(`Sent sticker: ${names}`);
+  }
+  return parts.filter(Boolean).join("\n");
+}
+
+export function formatSpeaker(user: User, member?: { displayName?: string | null } | null): string {
+  const username = user.username || "unknown";
+  const displayName = member?.displayName || user.displayName || username;
+  return `${displayName} (${username} - ${user.id})`;
+}
+
+export const SYSTEM_MESSAGE_PREFIX = "[SYSTEM MESSAGE: ";
+
+export function resolveMentions(
+  content: string,
+  message: Message,
+  memberNames?: Map<string, string>,
+): string {
+  const guild = message.guild;
+  const cacheMember = (id: string) => {
+    const m = guild?.members.cache.get(id);
+    return m ? m.displayName || m.user.displayName || m.user.username : undefined;
+  };
+  return content
+    .replace(/<@!?(\d+)>/g, (raw, id: string) => {
+      const name = memberNames?.get(id) ?? cacheMember(id);
+      return name ? `@${name}` : raw;
+    })
+    .replace(/<@&(\d+)>/g, (raw, id: string) => {
+      const name = guild?.roles.cache.get(id)?.name;
+      return name ? `@${name}` : raw;
+    })
+    .replace(/<#(\d+)>/g, (raw, id: string) => {
+      const channel = message.client.channels.cache.get(id) as { name?: unknown } | undefined;
+      return typeof channel?.name === "string" && channel.name ? `#${channel.name}` : raw;
+    });
 }
 
 // clamp to discord's 100 message fetch limit. fuck that api.
@@ -78,27 +161,35 @@ export async function fetchMessageHistory(
       );
     }
 
-    const resolveMentions = (content: string): string =>
-      content.replace(mentionPattern, (_, userId) => {
-        const name = memberNameMap.get(userId as string);
-        return name ? `@${name}` : `<@${userId}>`;
-      });
+    const systemKept = new Set<string>();
+    for (let i = sorted.length - 1, kept = 0; i >= 0 && kept < MAX_SYSTEM_MESSAGES; i--) {
+      const msg = sorted[i]!;
+      if (msg.system) {
+        systemKept.add(msg.id);
+        kept++;
+      }
+    }
 
     const processed = await Promise.all(
       sorted.map(async (msg) => {
-        const hasStickers = msg.stickers.size > 0;
-        const hasAttachments = msg.attachments.size > 0;
-        const embeds = embedText(msg);
-        const text = embeds ? `${msg.content}\n${embeds}`.trim() : msg.content;
-        if (msg.author.bot && text.trim() === "" && !hasStickers && !hasAttachments) return null;
-
-        let processedContent = resolveMentions(text);
-        if (hasStickers) {
-          const stickerStr = Array.from(msg.stickers.values())
-            .map((s) => `Sent sticker: "${s.name}"`)
-            .join(", ");
-          processedContent = processedContent.trim() ? `${processedContent}\n${stickerStr}` : stickerStr;
+        if (msg.system) {
+          if (!systemKept.has(msg.id)) return null;
+          const line = msg.content.trim();
+          return line
+            ? ({
+                id: msg.id,
+                role: "user",
+                content: line,
+                createdAt: msg.createdAt,
+                member: null,
+                system: true,
+              } as HistoryMessage)
+            : null;
         }
+
+        const signals = describeMessageSignals(msg);
+        const text = [msg.content, signals].filter(Boolean).join("\n");
+        if (msg.author.bot && text.trim() === "") return null;
 
         const isBotMessage = msg.author.bot && botId != null && msg.author.id === botId;
         const reactions: ReactionInfo[] = Array.from(msg.reactions.cache.values()).map((reaction) => ({
@@ -110,11 +201,10 @@ export async function fetchMessageHistory(
         return {
           id: msg.id,
           role: (isBotMessage ? "assistant" : "user") as "user" | "assistant",
-          content: processedContent,
+          content: resolveMentions(text, message, memberNameMap),
           createdAt: msg.createdAt,
           member: msg.author,
           reactions: reactions.length > 0 ? reactions : undefined,
-          hasAttachments: msg.attachments.size > 0 || undefined,
         } as HistoryMessage;
       }),
     );
@@ -133,19 +223,22 @@ export async function fetchMessageHistory(
 
 export function formatMessagesForAI(messages: HistoryMessage[]): FormattedMessage[] {
   return messages.map((msg) => {
+    if (msg.system)
+      return {
+        id: msg.id,
+        role: "user",
+        content: `${SYSTEM_MESSAGE_PREFIX}${msg.content}]`,
+        createdAt: msg.createdAt,
+        system: true,
+      };
     let content = msg.content;
-    const username = msg.member?.username || "unknown";
-    const userDisplayName = msg.member?.displayName || username || "unknown";
-    const userId = msg.member?.id || "unknown";
-
-    if (msg.role === "user") content = `${userDisplayName} (${username} - ${userId}): ${content}`;
+    if (msg.role === "user") content = `${msg.member ? formatSpeaker(msg.member) : "unknown"}: ${content}`;
     return {
       id: msg.id,
       role: msg.role,
       content,
       createdAt: msg.createdAt,
       reactions: msg.reactions,
-      hasAttachments: msg.hasAttachments,
     };
   });
 }
@@ -173,10 +266,6 @@ async function downloadAndEncodeImage(log: Logger, url: string, contentType: str
   }
 }
 
-function isImageAttachment(attachment: any): boolean {
-  return (attachment.contentType || "").startsWith("image/");
-}
-
 export async function extractImagesFromMessage(log: Logger, message: Message): Promise<ImageAttachment[]> {
   const results = await Promise.all(
     Array.from(message.attachments.values())
@@ -191,31 +280,49 @@ export async function extractImagesFromMessage(log: Logger, message: Message): P
   return results.filter((img): img is ImageAttachment => img !== null);
 }
 
+export async function extractFilesFromMessage(log: Logger, message: Message): Promise<FileAttachment[]> {
+  const candidates = Array.from(message.attachments.values()).filter(isTextAttachment);
+  const results = await Promise.all(
+    candidates.map(async (attachment): Promise<FileAttachment | null> => {
+      const name = sanitizeLabel(attachment.name || "unnamed file");
+      const type = (attachment.contentType || "").split(";")[0]!.trim().toLowerCase();
+      const meta = { name, contentType: type, size: attachment.size };
+      const outcome = attachment.url ? await fetchFileText(attachment.url) : ({ ok: false, reason: "no url" } as const);
+      if (!outcome.ok) {
+        log.debug(`Attachment ${name} not readable: ${outcome.reason}`);
+        return { ...meta, size: attachment.size ?? 0, text: "[file could not be read]", omittedChars: 0 };
+      }
+      return toFileAttachment(meta, outcome.text);
+    }),
+  );
+  return results.filter((f): f is FileAttachment => f !== null);
+}
+
 export async function fetchReferencedMessage(
   log: Logger,
   message: Message,
 ): Promise<ReferencedMessageInfo | null> {
   if (!message.reference || !message.reference.messageId) return null;
+  // a forward is rendered from its in-payload snapshot, there is nothing to fetch
+  if (message.reference.type === MessageReferenceType.Forward) return null;
   try {
     const referenced = await message.channel.messages.fetch(message.reference.messageId);
     if (!referenced) return null;
 
-    const displayName =
-      referenced.member?.displayName ||
-      referenced.author.displayName ||
-      referenced.author.username;
-    const embeds = embedText(referenced);
+    const signals = describeMessageSignals(referenced);
     const text = `[{{user}} is replying to]
     ---------------------
-    ${[referenced.content, embeds].filter(Boolean).join("\n")}
-     (by @${displayName})
+    ${[referenced.content, signals].filter(Boolean).join("\n")}
+     (by @${authorDisplayName(referenced)})
     --------------------- 
     `;
-    
 
-    const images = await extractImagesFromMessage(log, referenced);
-    const stickerImages = await extractStickerImagesFromMessage(log, referenced);
-    return { text, images: [...images, ...stickerImages] };
+    const [images, files, stickerImages] = await Promise.all([
+      extractImagesFromMessage(log, referenced),
+      extractFilesFromMessage(log, referenced),
+      extractStickerImagesFromMessage(log, referenced),
+    ]);
+    return { text, images: [...images, ...stickerImages], files };
   } catch (error) {
     log.error("Error fetching referenced message:", error);
     return null;

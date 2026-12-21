@@ -17,9 +17,15 @@ export function buildSummaryPrompt(
 
   const lines = segment
     .map((m) => {
+      // a Discord notice has no speaker: keep it as the marker the chat prompt uses
+      if (m.system) {
+        const notice = m.content.trim();
+        return notice ? `[SYSTEM MESSAGE: ${notice}]` : null;
+      }
       const text = stripSpeakerPrefix(m.content).trim();
       if (!text) return null;
-      const role = m.role === "assistant" ? charName : m.content.split(":")[0]?.trim() || userName;
+      // the label is the display name in front of " (username - id): ", else the whole leading token
+      const role = m.role === "assistant" ? charName : speakerName(m.content) || userName;
       return `${role}: ${text}`;
     })
     .filter((line): line is string => line !== null);
@@ -41,6 +47,7 @@ Rules:
 - Capture concrete facts: what was discussed, decisions made, who said/did what, any promises, plans, jokes, conflicts, relationship shifts, and notable emotional beats.
 - Be specific and information-dense. Prefer names, numbers, and concrete details over vague summaries.
 - Do NOT invent or speculate. Only record what actually appears in the transcript.
+- Lines in [square brackets] are runtime markers, not speech: [SYSTEM MESSAGE: ...] is a Discord notice (joins, pins, boosts), [Attachments: ...] names files or images whose contents are not in the transcript, [Forwarded message from @name: ...] is a forwarded message and [Poll: ...] is a poll. Record that they happened; never attribute them to whoever sent the surrounding line.
 - Do NOT include greetings, pleasantries, or meta-commentary ("here is a summary"). Just the recap.
 - Keep it tight: aim for a few short paragraphs at most.
 - You may use bullet points for clarity.${priorBlock}`;
@@ -53,13 +60,24 @@ Rules:
   ];
 }
 
+// "DisplayName (username - id): text" -> ["DisplayName", "text"], or null
+function splitSpeakerLine(content: string): [name: string, text: string] | null {
+  const close = content.indexOf("): ");
+  if (close === -1) return null;
+  const label = content.slice(0, close + 1);
+  const m = label.match(/^[^(:]+ \([^():]+ - [0-9]+\)$/);
+  return m ? [label.slice(0, label.indexOf(" (")), content.slice(close + 3)] : null;
+}
+
+function speakerName(content: string): string | null {
+  return splitSpeakerLine(content)?.[0] ?? null;
+}
+
 /**
  * The transcript lines already carry a "DisplayName (username - id): ..." prefix
  * from formatMessagesForAI. For the summary we want the speaker name only once.
- * This strips a leading "Name (...): " so we can re-add a clean label.
+ * This strips a leading "DisplayName (username - id): " so we can re-add a clean label.
  */
 function stripSpeakerPrefix(content: string): string {
-  const m = content.match(/^[^(:]*\([^)]*\)\s*-\s*\d+\s*:\s*([\s\S]*)$/);
-  if (m) return m[1]!;
-  return content;
+  return splitSpeakerLine(content)?.[1] ?? content;
 }

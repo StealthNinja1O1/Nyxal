@@ -17,7 +17,12 @@ import type { DiscordClient } from "./adapter/DiscordClient";
 import { generateAIResponse, type PromptDeps } from "./prompt";
 import { runResponsePipeline } from "./utils/responsePipeline";
 import { MessageResponseContext } from "./utils/ResponseContexts";
-import { fetchReferencedMessage, extractImagesFromMessage, extractStickerImagesFromMessage } from "./history";
+import {
+  fetchReferencedMessage,
+  extractFilesFromMessage,
+  extractImagesFromMessage,
+  extractStickerImagesFromMessage,
+} from "./history";
 import { maybeSummarize } from "./summary/summarizer";
 import { loadMcpCommandDefs } from "./mcp/loader";
 
@@ -190,11 +195,18 @@ export class DiscordBot {
         }, 8000);
       }
 
-      const referenced = await fetchReferencedMessage(this.log, message);
+      // one round trip for everything: the reply target, and the trigger's own
+      // images, stickers and files. sequential awaits would stack the timeouts.
+      const [referenced, currentImages, stickerImages, currentFiles] = await Promise.all([
+        fetchReferencedMessage(this.log, message),
+        extractImagesFromMessage(this.log, message),
+        extractStickerImagesFromMessage(this.log, message),
+        extractFilesFromMessage(this.log, message),
+      ]);
       const replyContext = referenced?.text || null;
-      const currentImages = await extractImagesFromMessage(this.log, message);
-      const stickerImages = await extractStickerImagesFromMessage(this.log, message);
       const allImages: ImageAttachment[] = [...currentImages, ...stickerImages, ...(referenced?.images || [])];
+      // trigger files last: the token budget keeps the newest when it runs out
+      const allFiles = [...(referenced?.files || []), ...currentFiles];
 
       const { response, messages, model, temperature, fetchedWindow, userName, toolCallCommands, toolTurn } =
         await generateAIResponse(
@@ -205,6 +217,7 @@ export class DiscordBot {
           replyContext,
           allImages,
           this.chatMemoryBook,
+          allFiles,
         );
       this.log.debug(`Raw LLM response: ${response}`);
 

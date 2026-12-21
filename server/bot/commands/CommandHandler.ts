@@ -23,11 +23,16 @@ import { InteractionResponseContext } from "../utils/ResponseContexts";
 import {
   fetchMessageHistory,
   formatMessagesForAI,
+  formatSpeaker,
+  describeMessageSignals,
+  extractFilesFromMessage,
   extractImagesFromMessage,
   extractStickerImagesFromMessage,
 } from "../history";
 import { generateResponse, generateToolResponse, type WireMessage } from "../api/llm";
 import { describeImages, formatImageDescriptions } from "../api/vision";
+import { fileTokenBudget, fitFilesToBudget } from "../prompt";
+import { formatFiles } from "../utils/fileText";
 import { CommandManager } from "./CommandManager";
 import type { Logger } from "../utils/logger";
 
@@ -332,8 +337,11 @@ export class CommandHandler {
         const history = await fetchMessageHistory(this.log, this.bot.getMetadataStore(), targetMessage as Message, config.maxHistoryMessages, botId);
         const formattedHistory = formatMessagesForAI(history);
 
-        const targetImages = await extractImagesFromMessage(this.log, targetMessage as Message);
-        const targetStickerImages = await extractStickerImagesFromMessage(this.log, targetMessage as Message);
+        const [targetImages, targetStickerImages, targetFiles] = await Promise.all([
+          extractImagesFromMessage(this.log, targetMessage as Message),
+          extractStickerImagesFromMessage(this.log, targetMessage as Message),
+          extractFilesFromMessage(this.log, targetMessage as Message),
+        ]);
         const allTargetImages = [...targetImages, ...targetStickerImages];
         let imageDescriptionText = "";
         if (config.enableVision && allTargetImages.length > 0 && config.visionModel) {
@@ -346,10 +354,11 @@ export class CommandHandler {
           }
         }
 
-        const targetContent = targetMessage.content || "";
-        const messageContent = imageDescriptionText
-          ? `${displayName} (${userName} - ${userId}): ${imageDescriptionText}${targetContent ? "\n" + targetContent : ""}`
-          : `${displayName} (${userName} - ${userId}): ${targetContent}`;
+        const targetSignals = describeMessageSignals(targetMessage as Message, { attachments: false });
+        const targetText = [imageDescriptionText, targetMessage.content || "", targetSignals]
+          .filter(Boolean)
+          .join("\n");
+        const messageContent = `${formatSpeaker(targetMessage.author, targetMessage.member)}: ${targetText}`;
 
         formattedHistory.push({
           id: targetMessage.id,
@@ -373,7 +382,18 @@ export class CommandHandler {
           });
         }
 
-        const trimmed = await trimMessagesToTokenBudget(deps, allMessages, this.bot.getCharacter(), userName, config.maxContextTokens);
+        const fileContext = formatFiles(
+          fitFilesToBudget(targetFiles, deps.tokens.count, fileTokenBudget(config.maxContextTokens)),
+        );
+        const trimmed = await trimMessagesToTokenBudget(
+          deps,
+          allMessages,
+          this.bot.getCharacter(),
+          userName,
+          config.maxContextTokens,
+          [],
+          deps.tokens.count(fileContext),
+        );
 
         const targetGuild = targetMessage.guild;
         const guildEmojis = targetGuild?.emojis.cache || null;
@@ -392,6 +412,7 @@ export class CommandHandler {
           userName,
           guildInfo,
           chatMemoryBook: this.bot.getChatMemoryBook(),
+          fileContext,
         });
 
         const { raw, nativeCommands, initialToolTurn } = await this.generateForInteraction(deps, model, messages, temperature);

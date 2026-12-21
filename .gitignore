@@ -137,6 +137,7 @@ dist
 *.db-journal
 *.db-wal
 *.db-shm
+/.probe-tmp/
 # yarn v2
 .yarn/cache
 .yarn/unplugged
