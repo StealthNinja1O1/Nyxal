@@ -86,8 +86,14 @@ Quick reference:
 # run the prebuilt binary
 ./nyxal              # opens http://localhost:3000
 
-# build a single-file binary
+# build a single-file binary (native platform, bun 1.5 AOT)
 bun run compile
+
+# classic JIT + bytecode build instead of AOT
+bun run compile --no-aot
+
+# cross-compile for other platforms (JIT; AOT builds only for the host platform)
+bun scripts/compile.ts bun-windows-x64 bun-darwin-x64 ...
 
 # docker
 docker compose up -d

@@ -1,7 +1,8 @@
 // compile Nyxal into SINGLE standalone bun binaries
 //
 // usage:
-//   bun scripts/compile.ts                                      # native host build
+//   bun scripts/compile.ts                                      # native host build (AOT, bun >= 1.5)
+//   bun scripts/compile.ts --no-aot                             # native host build, JIT + bytecode
 //   bun scripts/compile.ts bun-linux-x64                        # one cross target
 //   bun scripts/compile.ts bun-linux-x64 bun-windows-x64 ...    # several at once
 //
@@ -11,8 +12,18 @@
 // web build + manifest generation happen ONCE; each target is then compiled.
 // output -> ./build/nyxal[.exe] (native) or ./build/nyxal-<target>[.exe] (cross).
 //
-// note: --bytecode is platform-specific, so it is only added for native builds.
-// cross-compiled targets skip it to avoid shipping a binary that won't start.
+// native builds default to bun 1.5's ahead-of-time compiler (--aot): ~40%
+// smaller binary, faster startup, less memory. --no-aot falls back to the
+// classic JIT + --bytecode build.
+//
+// cross-compiled targets always use the classic JIT build: AOT can only build
+// for the platform bun itself runs on, and --bytecode is platform-specific
+// anyway (release CI builds each target on a matching runner instead, except
+// darwin-x64, which cross-compiles from linux).
+//
+// --compile-autoload-dotenv is passed on AOT builds because AOT disables .env
+// loading by default; without it a .env next to the binary would silently stop
+// working (the classic JIT build loads .env on its own).
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -22,7 +33,9 @@ const BUILD_DIR = join(ROOT, "build");
 const MANIFEST = join(ROOT, "server", "embeddedManifest.gen.ts");
 const STUB = readFileSync(MANIFEST, "utf8");
 
-const targets = process.argv.slice(2);
+const argv = process.argv.slice(2);
+const useJit = argv.includes("--no-aot");
+const targets = argv.filter((a) => a !== "--no-aot");
 
 function outfileFor(t: string | undefined): string {
   if (!t) return process.platform === "win32" ? "nyxal.exe" : "nyxal";
@@ -126,11 +139,16 @@ try {
       "--outfile", binPath,
     ];
     if (t) {
+      // cross target: AOT and --bytecode are both platform-specific, so cross
+      // builds stay on the classic JIT bundle.
       compileArgs.push("--target", t);
-    } else {
+    } else if (useJit) {
       compileArgs.push("--bytecode"); // platform-specific, native only
+    } else {
+      // native: bun 1.5 ahead-of-time compilation.
+      compileArgs.push("--aot", "--compile-autoload-dotenv");
     }
-    run("bun", compileArgs, `compile${t ? " " + t : ""}`);
+    run("bun", compileArgs, `compile${t ? " " + t : useJit ? " native (jit)" : " native (aot)"}`);
     built.push(binName);
   }
 } finally {

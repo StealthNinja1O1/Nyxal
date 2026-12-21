@@ -11,7 +11,39 @@ permissions:
 
 jobs:
   build-binaries:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native builds: bun 1.5 AOT compiled on a runner matching the target platform as AOT cannot cross-compile.
+          - name: linux-x64
+            os: ubuntu-latest
+            bin: nyxal-linux-x64
+            artifact: nyxal-linux-x64.gz
+            native: "true"
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            bin: nyxal-linux-arm64
+            artifact: nyxal-linux-arm64.gz
+            native: "true"
+          - name: windows-x64
+            os: windows-latest
+            bin: nyxal-windows-x64.exe
+            artifact: nyxal-windows-x64.zip
+            native: "true"
+          - name: darwin-arm64
+            os: macos-latest
+            bin: nyxal-darwin-arm64
+            artifact: nyxal-darwin-arm64.gz
+            native: "true"
+          # No github runner for this so non native version, go buy new macs 
+          - name: darwin-x64
+            os: ubuntu-latest
+            bin: nyxal-darwin-x64
+            artifact: nyxal-darwin-x64.gz
+            native: "false"
+            target: bun-darwin-x64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -21,36 +53,105 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      - run: bun scripts/compile.ts bun-linux-x64 bun-linux-arm64 bun-windows-x64 bun-darwin-arm64 bun-darwin-x64
-      - name: Smoke test (linux-x64)
+      - name: Build (native AOT)
+        if: matrix.native == 'true'
+        run: bun scripts/compile.ts
+
+      - name: Build (cross-compiled JIT)
+        if: matrix.native == 'false'
+        run: bun scripts/compile.ts ${{ matrix.target }}
+
+      - name: Normalize binary name
+        if: matrix.native == 'true'
+        shell: bash
         run: |
-          ./build/nyxal-linux-x64 &
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            mv build/nyxal.exe "build/${{ matrix.bin }}"
+          else
+            mv build/nyxal "build/${{ matrix.bin }}"
+          fi
+
+      - name: Smoke test (unix)
+        if: matrix.native == 'true' && runner.os != 'Windows'
+        run: |
+          NYXAL_PORT=3099 NYXAL_DB_PATH="$RUNNER_TEMP/nyxal-smoke.db" "./build/${{ matrix.bin }}" &
           PID=$!
-          sleep 3
-          curl -fsS http://localhost:3000/api/health
-          curl -fsS http://localhost:3000/ | grep -q '<!doctype html>'
+          sleep 1
+          curl -fsS http://localhost:3099/api/health
+          # the ui must actually load: index.html plus its hashed assets
+          curl -fsS http://localhost:3099/ -o page.html
+          grep -q '<!doctype html>' page.html
+          JS=$(grep -oE 'src="[^"]+\.js"' page.html | head -1 | sed 's/src="//;s/"//')
+          CSS=$(grep -oE 'href="[^"]+\.css"' page.html | head -1 | sed 's/href="//;s/"//')
+          curl -fsS "http://localhost:3099$JS" -o /dev/null
+          curl -fsS "http://localhost:3099$CSS" -o /dev/null
           kill $PID
 
-      - name: Archive (unix)
+      - name: Smoke test (windows)
+        if: matrix.native == 'true' && runner.os == 'Windows'
+        shell: pwsh
         run: |
-          gzip -kf build/nyxal-linux-x64
-          gzip -kf build/nyxal-linux-arm64
-          gzip -kf build/nyxal-darwin-arm64
-          gzip -kf build/nyxal-darwin-x64
+          $env:NYXAL_PORT = "3099"
+          $env:NYXAL_DB_PATH = "$env:RUNNER_TEMP\nyxal-smoke.db"
+          $p = Start-Process -PassThru -NoNewWindow -FilePath "$PWD\build\${{ matrix.bin }}"
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 100; $i++) {
+              Start-Sleep -Milliseconds 100
+              try {
+                $r = Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099/api/health" -TimeoutSec 2
+                if ($r.StatusCode -eq 200) { $ok = $true; break }
+              } catch {}
+            }
+            if (-not $ok) { throw "nyxal never became healthy" }
+            $html = (Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099/").Content
+            if ($html -notmatch '<!doctype html>') { throw "index.html not served" }
+            if ($html -match 'src="([^"]+\.js)"') {
+              Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099$($Matches[1])" -UseBasicParsing | Out-Null
+            }
+            if ($html -match 'href="([^"]+\.css)"') {
+              Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099$($Matches[1])" -UseBasicParsing | Out-Null
+            }
+          } finally {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Archive (unix)
+        if: runner.os != 'Windows'
+        run: gzip -kf "build/${{ matrix.bin }}"
 
       - name: Archive (windows)
-        run: zip -j build/nyxal-windows-x64.zip build/nyxal-windows-x64.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "build/${{ matrix.bin }}" -DestinationPath "build/${{ matrix.artifact }}" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: build/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  release:
+    needs: build-binaries
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Upload to release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            build/nyxal-linux-x64.gz
-            build/nyxal-linux-arm64.gz
-            build/nyxal-darwin-arm64.gz
-            build/nyxal-darwin-x64.gz
-            build/nyxal-windows-x64.zip
+            dist/nyxal-linux-x64.gz
+            dist/nyxal-linux-arm64.gz
+            dist/nyxal-darwin-arm64.gz
+            dist/nyxal-darwin-x64.gz
+            dist/nyxal-windows-x64.zip
           generate_release_notes: true
 
   docker:
