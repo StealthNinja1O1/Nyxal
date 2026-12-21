@@ -127,7 +127,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: nyxal-${{ matrix.name }}
           path: build/${{ matrix.artifact }}
           if-no-files-found: error
 
@@ -140,6 +140,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: nyxal-*
           path: dist
           merge-multiple: true
 
