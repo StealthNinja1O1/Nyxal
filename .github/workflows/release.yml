@@ -107,10 +107,10 @@ jobs:
             $html = (Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099/").Content
             if ($html -notmatch '<!doctype html>') { throw "index.html not served" }
             if ($html -match 'src="([^"]+\.js)"') {
-              Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099$($Matches[1])" -UseBasicParsing | Out-Null
+              Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099$($Matches[1])" | Out-Null
             }
             if ($html -match 'href="([^"]+\.css)"') {
-              Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099$($Matches[1])" -UseBasicParsing | Out-Null
+              Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3099$($Matches[1])" | Out-Null
             }
           } finally {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
